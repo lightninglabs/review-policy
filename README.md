@@ -363,6 +363,57 @@ event's `base_ref`, gets a failing check on the group's head commit and the
 run fails. So does a PR that no longer targets the queue's base branch.
 `workflow_dispatch` with a `pr` input re-runs the check for one PR.
 
+## Automated severity classifier
+
+`lightninglabs/review-policy/classify@<sha>` is a companion action that applies
+trusted `severity-*` labels as the `review-policy` App using the same
+`.github/review-policy.yml` path floor from the base branch:
+
+- **Deterministic floor first:** If the path floor is already `CRITICAL`, the
+  classifier applies `severity-critical` immediately without calling an LLM.
+- **Upward-only LLM refinement (`claude-opus-5-5`):** On PRs from trusted
+  authors (write access on the repo), the classifier runs automatically on open
+  and push, taking `max(path floor, LLM score)`.
+- **External authors (no write access):** Deterministic path floors still run
+  automatically; LLM classification runs only when a maintainer applies the
+  `severity-check` trigger label (or runs `workflow_dispatch`), and the trigger
+  label is removed once classified.
+- **Overrides & opt-out:** A maintainer-applied `severity-override-*` label is
+  honored (still clamped to the path floor) without calling the LLM;
+  `skip-severity-check` skips classification.
+
+```yaml
+# .github/workflows/review-policy-classify.yml
+name: review-policy-classify
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
+    inputs:
+      pr: { required: true }
+concurrency:
+  group: review-policy-classify-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  classify:
+    # Avoid cancelling an in-progress run when an unrelated label is added.
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'severity-check' ||
+      startsWith(github.event.label.name, 'severity-override-')
+    runs-on: ubuntu-latest
+    environment: review-policy
+    steps:
+      - uses: lightninglabs/review-policy/classify@<sha>
+        with:
+          app_id: ${{ vars.REVIEW_POLICY_APP_ID || secrets.REVIEW_POLICY_APP_ID }}
+          private_key: ${{ secrets.REVIEW_POLICY_APP_KEY }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+```
+
 ## Development
 
 ```sh

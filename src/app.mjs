@@ -6,6 +6,8 @@ import { createClient } from './github.mjs';
 
 // The permissions the check needs. The token asks for no more.
 export const APP_PERMISSIONS = { checks: 'write', contents: 'read', pull_requests: 'read' };
+// The permissions the severity classifier needs to apply trusted labels.
+export const CLASSIFY_APP_PERMISSIONS = { contents: 'read', pull_requests: 'read', issues: 'write' };
 
 const b64url = (data) => Buffer.from(data).toString('base64url');
 
@@ -32,7 +34,7 @@ export function appJwt(appId, privateKey, now = Date.now()) {
 
 // installationToken mints a token for the App's installation on repo.
 // It returns the token and the App's slug and bot login.
-export async function installationToken({ appId, privateKey, repo, apiUrl, fetch, now }) {
+export async function installationToken({ appId, privateKey, repo, apiUrl, fetch, now, permissions = APP_PERMISSIONS }) {
   const jwt = appJwt(appId, privateKey, now);
   const app = createClient({ token: jwt, apiUrl, fetch });
   const info = await app.request('GET', '/app');
@@ -40,7 +42,7 @@ export async function installationToken({ appId, privateKey, repo, apiUrl, fetch
   const installation = await app.request('GET', `/repos/${repo}/installation`);
   if (!Number.isInteger(installation?.id)) throw new Error(`the App is not installed on ${repo}`);
   const minted = await app.request('POST', `/app/installations/${installation.id}/access_tokens`, {
-    body: { repositories: [repo.split('/')[1]], permissions: APP_PERMISSIONS },
+    body: { repositories: [repo.split('/')[1]], permissions },
   });
   if (typeof minted?.token !== 'string' || !minted.token) throw new Error('GitHub returned no installation token');
   return { token: minted.token, slug: info.slug, login: `${info.slug}[bot]` };

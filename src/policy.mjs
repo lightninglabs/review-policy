@@ -15,7 +15,7 @@ const NEUTRAL_STATES = new Set(['COMMENTED', 'PENDING']);
 
 const lc = (s) => String(s ?? '').toLowerCase();
 const rank = (sev) => SEVERITIES.indexOf(sev);
-const maxSeverity = (a, b) => (a === null ? b : b === null ? a : rank(a) >= rank(b) ? a : b);
+export const maxSeverity = (a, b) => (a === null ? b : b === null ? a : rank(a) >= rank(b) ? a : b);
 const short = (sha) => String(sha ?? '').slice(0, 7);
 
 export function hasWrite(permissions, login) {
@@ -71,7 +71,7 @@ function latestReviews(reviews) {
 
 // floorOf returns the path floor for one path, or null. The policy file
 // is always CRITICAL.
-function floorOf(config, path) {
+export function floorOf(config, path) {
   let pf = path === CONFIG_PATH ? 'critical' : null;
   for (const sev of SEVERITIES) {
     if (matchAny(config.floor[sev], path)) pf = maxSeverity(pf, sev);

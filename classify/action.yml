@@ -1,0 +1,26 @@
+name: review-policy-classify
+description: Classify PR risk using base-branch path floors and Claude, applying trusted severity-* labels as the review-policy App.
+inputs:
+  app_id:
+    description: The review-policy GitHub App's id (used to apply trusted severity-* labels).
+    required: true
+  private_key:
+    description: The App's private key (PEM), stored in the default-branch-only environment.
+    required: true
+  anthropic_api_key:
+    description: Anthropic API key for LLM classification.
+    required: true
+  model:
+    description: Anthropic model id for severity classification.
+    required: false
+    default: claude-opus-5-5
+  trigger_label:
+    description: Label a maintainer applies to trigger LLM classification on external/fork PRs.
+    required: false
+    default: severity-check
+  anthropic_api_url:
+    description: Optional Anthropic API base URL override.
+    required: false
+runs:
+  using: node24
+  main: ../dist/classify.mjs
