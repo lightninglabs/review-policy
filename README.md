@@ -374,13 +374,17 @@ trusted `severity-*` labels as the `review-policy` App using the same
 - **Upward-only LLM refinement (`claude-opus-5-5`):** On PRs from trusted
   authors (write access on the repo), the classifier runs automatically on open
   and push, taking `max(path floor, LLM score)`.
-- **External authors (no write access):** Deterministic path floors still run
-  automatically; LLM classification runs only when a maintainer applies the
-  `severity-check` trigger label (or runs `workflow_dispatch`), and the trigger
-  label is removed once classified.
-- **Overrides & opt-out:** A maintainer-applied `severity-override-*` label is
-  honored (still clamped to the path floor) without calling the LLM;
-  `skip-severity-check` skips classification.
+- **External authors (no write access):** If the path floor is `CRITICAL`,
+  `severity-critical` applies immediately; otherwise, pushes without a
+  maintainer-applied `severity-check` label clear any prior App-applied
+  `severity-*` labels so `review-policy` fails closed with `needs severity`
+  until a maintainer triggers classification or labels the PR.
+- **Maintainer labels, overrides & opt-out:** Maintainer-applied `severity-*`
+  labels are never removed or lowered. A maintainer-applied
+  `severity-override-*` label is honored (clamped to the path floor) without
+  calling the LLM; `skip-severity-check` skips classification.
+- **Incomplete diffs:** If any file patch is missing/truncated or the file list
+  is incomplete, the LLM result is clamped to at least `medium`.
 
 ```yaml
 # .github/workflows/review-policy-classify.yml

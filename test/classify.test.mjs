@@ -9,6 +9,7 @@ import {
   buildClassifierPrompt,
   computePathFloor,
   findTrustedOverride,
+  findTrustedSeverity,
   hasTrustedTrigger,
   parseClassification,
   runClassify,
@@ -25,6 +26,7 @@ const { privateKey: KEY, publicKey: PUB } = generateKeyPairSync('rsa', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
 });
 const APP_CFG = { id: 6002788, slug: 'lightninglabs-review-policy', installationId: 42, publicKey: PUB };
+const APP_BOT = `${APP_CFG.slug}[bot]`;
 const quiet = () => {};
 
 function makeEnv(eventName, event, extra = {}) {
@@ -45,7 +47,15 @@ function makeEnv(eventName, event, extra = {}) {
   };
 }
 
-function makeWorld({ pr = {}, files = [{ filename: 'lnrpc/rpc.go', patch: '+// comment' }], timeline = [], permissions = { author: 'write', maint1: 'write' }, llmResponse = { severity: 'low', reason: 'comment only' } } = {}) {
+function makeWorld({
+  pr = {},
+  files = [{ filename: 'lnrpc/rpc.go', patch: '+// comment' }],
+  changedFiles,
+  timeline = [],
+  permissions = { author: 'write', maint1: 'write' },
+  llmResponse = { severity: 'low', reason: 'comment only' },
+  stopReason = 'end_turn',
+} = {}) {
   const labels = (pr.labels ?? []).map((name) => (typeof name === 'string' ? { name } : name));
   const state = {
     repo: REPO,
@@ -62,7 +72,7 @@ function makeWorld({ pr = {}, files = [{ filename: 'lnrpc/rpc.go', patch: '+// c
           head: { sha: HEAD },
           base: { ref: 'master' },
           labels,
-          changed_files: files.length,
+          changed_files: changedFiles ?? files.length,
         },
         files,
         reviews: [],
@@ -81,7 +91,10 @@ function makeWorld({ pr = {}, files = [{ filename: 'lnrpc/rpc.go', patch: '+// c
       const body = JSON.parse(init.body);
       llmCalls.push({ url: href, headers: init.headers, body });
       return new Response(
-        JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(llmResponse) }] }),
+        JSON.stringify({
+          stop_reason: stopReason,
+          content: [{ type: 'text', text: JSON.stringify(llmResponse) }],
+        }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
@@ -135,6 +148,15 @@ describe('classify pure helpers', () => {
     );
   });
 
+  test('findTrustedSeverity returns highest maintainer-applied severity-* label', () => {
+    const perms = { maint1: 'write', author: 'write' };
+    const tl = [
+      { event: 'labeled', label: 'severity-low', actor: APP_BOT },
+      { event: 'labeled', label: 'severity-critical', actor: 'maint1' },
+    ];
+    assert.equal(findTrustedSeverity(['severity-low', 'severity-critical'], tl, 'author', perms), 'critical');
+  });
+
   test('hasTrustedTrigger requires write maintainer other than author', () => {
     const perms = { maint1: 'write', author: 'read' };
     assert.equal(
@@ -147,16 +169,24 @@ describe('classify pure helpers', () => {
     );
   });
 
-  test('buildClassifierPrompt includes rubric and untrusted delimiters', () => {
-    const p = buildClassifierPrompt({ title: 'fix', body: 'desc', files: [{ filename: 'a.go', patch: '+x' }], floorSeverity: 'high' });
-    assert.match(p, /Deterministic path floor on this PR: HIGH/);
-    assert.match(p, /<untrusted_pr_title>/);
-    assert.match(p, /<untrusted_diff>/);
+  test('buildClassifierPrompt includes rubric, untrusted delimiters, and tracks incomplete diffs', () => {
+    const ok = buildClassifierPrompt({ title: 'fix', body: 'desc', files: [{ filename: 'a.go', patch: '+x' }], filesTotal: 1, floorSeverity: 'high' });
+    assert.equal(ok.diffIncomplete, false);
+    assert.match(ok.prompt, /Deterministic path floor on this PR: HIGH/);
+    assert.match(ok.prompt, /<untrusted_pr_title>/);
+    assert.match(ok.prompt, /<untrusted_changed_files>/);
+    assert.match(ok.prompt, /<untrusted_diff>/);
+
+    const missingPatch = buildClassifierPrompt({ title: 'bin', body: '', files: [{ filename: 'a.bin' }], filesTotal: 1, floorSeverity: null });
+    assert.equal(missingPatch.diffIncomplete, true);
+
+    const missingFiles = buildClassifierPrompt({ title: 'huge', body: '', files: [{ filename: 'a.go', patch: '+x' }], filesTotal: 3001, floorSeverity: null });
+    assert.equal(missingFiles.diffIncomplete, true);
   });
 });
 
 describe('runClassify end-to-end', () => {
-  test('trusted author runs claude-opus-5-5, refines upward, and mints least-privilege token', async () => {
+  test('trusted author runs claude-opus-5-5 with valid Opus 5.5 request body and least-privilege token', async () => {
     const w = makeWorld({ llmResponse: { severity: 'medium', reason: 'changes RPC output' } });
     const res = await runClassify({
       env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
@@ -166,10 +196,31 @@ describe('runClassify end-to-end', () => {
     assert.equal(res.severity, 'medium');
     assert.equal(res.source, 'llm');
     assert.equal(w.llmCalls.length, 1);
-    assert.equal(w.llmCalls[0].body.model, DEFAULT_MODEL);
+    const req = w.llmCalls[0].body;
+    assert.equal(req.model, DEFAULT_MODEL);
+    assert.equal('temperature' in req, false);
+    assert.equal('top_p' in req, false);
+    assert.equal('top_k' in req, false);
+    assert.ok(req.max_tokens >= 4096);
+    assert.equal(req.output_config?.effort, 'low');
+    assert.equal(req.output_config?.format?.type, 'json_schema');
     assert.deepEqual(w.labelOps, [{ op: 'add', labels: ['severity-medium'] }]);
     assert.deepEqual(w.state.tokenRequests[0].permissions, CLASSIFY_APP_PERMISSIONS);
     assert.equal(w.gh.revoked.size, 1);
+  });
+
+  test('rejects truncated or refused Anthropic responses clearly', async () => {
+    for (const stopReason of ['max_tokens', 'refusal']) {
+      const w = makeWorld({ stopReason });
+      await assert.rejects(
+        runClassify({
+          env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
+          fetch: w.fetch,
+          log: quiet,
+        }),
+        new RegExp(`stop_reason="${stopReason}"`),
+      );
+    }
   });
 
   test('LLM cannot downgrade below deterministic path floor', async () => {
@@ -203,8 +254,74 @@ describe('runClassify end-to-end', () => {
     assert.deepEqual(w.labelOps, [{ op: 'add', labels: ['severity-critical'] }]);
   });
 
-  test('external author without trigger skips LLM when no floor', async () => {
-    const w = makeWorld({ pr: { author: 'outsider' } });
+  test('maintainer-applied severity-critical is never removed or lowered by LLM', async () => {
+    const w = makeWorld({
+      pr: { labels: ['severity-critical'] },
+      timeline: [{ event: 'labeled', label: { name: 'severity-critical' }, actor: { login: 'maint1' } }],
+      llmResponse: { severity: 'low', reason: 'looks minor' },
+    });
+    const res = await runClassify({
+      env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
+      fetch: w.fetch,
+      log: quiet,
+    });
+    assert.equal(res.severity, 'critical');
+    assert.equal(w.llmCalls.length, 0);
+    assert.deepEqual(w.labelOps, []);
+  });
+
+  test('maintainer-applied severity-high is preserved when LLM returns low', async () => {
+    const w = makeWorld({
+      pr: { labels: ['severity-high'] },
+      timeline: [{ event: 'labeled', label: { name: 'severity-high' }, actor: { login: 'maint1' } }],
+      llmResponse: { severity: 'low', reason: 'looks minor' },
+    });
+    const res = await runClassify({
+      env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
+      fetch: w.fetch,
+      log: quiet,
+    });
+    assert.equal(res.severity, 'high');
+    assert.equal(res.source, 'maintainer');
+    assert.deepEqual(w.labelOps, []);
+  });
+
+  test('external author push without trigger clears stale App severity-low', async () => {
+    const w = makeWorld({
+      pr: { author: 'outsider', labels: ['severity-low'] },
+      timeline: [{ event: 'labeled', label: { name: 'severity-low' }, actor: { login: APP_BOT } }],
+    });
+    const res = await runClassify({
+      env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
+      fetch: w.fetch,
+      log: quiet,
+    });
+    assert.equal(res.skipped, true);
+    assert.equal(w.llmCalls.length, 0);
+    assert.deepEqual(w.labelOps, [{ op: 'delete', label: 'severity-low' }]);
+  });
+
+  test('external author push without trigger and non-critical floor clears stale App severity-critical instead of lowering to high', async () => {
+    const w = makeWorld({
+      pr: { author: 'outsider', labels: ['severity-critical'] },
+      files: [{ filename: 'routing/router.go', patch: '+x' }],
+      timeline: [{ event: 'labeled', label: { name: 'severity-critical' }, actor: { login: APP_BOT } }],
+    });
+    const res = await runClassify({
+      env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
+      fetch: w.fetch,
+      log: quiet,
+    });
+    assert.equal(res.skipped, true);
+    assert.equal(w.llmCalls.length, 0);
+    assert.deepEqual(w.labelOps, [{ op: 'delete', label: 'severity-critical' }]);
+  });
+
+  test('external author push without trigger preserves maintainer-applied severity-* label', async () => {
+    const w = makeWorld({
+      pr: { author: 'outsider', labels: ['severity-medium'] },
+      timeline: [{ event: 'labeled', label: { name: 'severity-medium' }, actor: { login: 'maint1' } }],
+    });
     const res = await runClassify({
       env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
       fetch: w.fetch,
@@ -215,26 +332,13 @@ describe('runClassify end-to-end', () => {
     assert.deepEqual(w.labelOps, []);
   });
 
-  test('external author without trigger still gets deterministic floor', async () => {
-    const w = makeWorld({
-      pr: { author: 'outsider' },
-      files: [{ filename: 'routing/router.go', patch: '+x' }],
-    });
-    const res = await runClassify({
-      env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
-      fetch: w.fetch,
-      log: quiet,
-    });
-    assert.equal(res.severity, 'high');
-    assert.equal(res.source, 'floor');
-    assert.equal(w.llmCalls.length, 0);
-    assert.deepEqual(w.labelOps, [{ op: 'add', labels: ['severity-high'] }]);
-  });
-
-  test('external author with maintainer severity-check trigger runs LLM and removes trigger', async () => {
+  test('external author with maintainer severity-check trigger runs LLM, replaces App label, and removes trigger', async () => {
     const w = makeWorld({
       pr: { author: 'outsider', labels: ['severity-check', 'severity-low'] },
-      timeline: [{ event: 'labeled', label: { name: 'severity-check' }, actor: { login: 'maint1' } }],
+      timeline: [
+        { event: 'labeled', label: { name: 'severity-low' }, actor: { login: APP_BOT } },
+        { event: 'labeled', label: { name: 'severity-check' }, actor: { login: 'maint1' } },
+      ],
       llmResponse: { severity: 'medium', reason: 'updates CLI flags' },
     });
     const res = await runClassify({
@@ -250,6 +354,22 @@ describe('runClassify end-to-end', () => {
       { op: 'delete', label: 'severity-low' },
       { op: 'add', labels: ['severity-medium'] },
     ]);
+  });
+
+  test('incomplete diff clamps LLM low rating up to medium', async () => {
+    const w = makeWorld({
+      files: [{ filename: 'lnrpc/large.go' }],
+      llmResponse: { severity: 'low', reason: 'looks minor' },
+    });
+    const res = await runClassify({
+      env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
+      fetch: w.fetch,
+      log: quiet,
+    });
+    assert.equal(res.severity, 'medium');
+    assert.equal(res.source, 'llm-clamped');
+    assert.equal(res.diffIncomplete, true);
+    assert.deepEqual(w.labelOps, [{ op: 'add', labels: ['severity-medium'] }]);
   });
 
   test('maintainer severity-override-* skips LLM and respects path floor', async () => {
