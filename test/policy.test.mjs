@@ -623,18 +623,49 @@ experts:
   });
 });
 
+describe('rule: external authors', () => {
+  test('external author (read permission) cannot pass LOW with bot approval alone', () => {
+    const r = evaluate(input({ author: 'reader', reviews: [approve(BOT)] }));
+    assert.equal(r.pass, false);
+    assert.equal(r.details.externalAuthor, true);
+    assert.match(r.reason, /bot approval does not count for external authors/);
+    assert.deepEqual(r.details.ignoredApprovals, [{ login: BOT, why: 'bot approval void for external author' }]);
+  });
+
+  test('external author (unknown / no permission) cannot pass LOW with bot approval alone', () => {
+    const r = evaluate(input({ author: 'stranger', reviews: [approve(BOT)] }));
+    assert.equal(r.pass, false);
+    assert.equal(r.details.externalAuthor, true);
+  });
+
+  test('external author passes LOW with 1 human approval', () => {
+    const r = evaluate(input({ author: 'stranger', reviews: [approve(BOT), approve('maint1')] }));
+    assert.equal(r.pass, true);
+    assert.equal(r.details.externalAuthor, true);
+  });
+
+  test('author with write, maintain, or admin access can pass LOW with bot approval', () => {
+    for (const author of ['author', 'maint3', 'maint2']) {
+      const r = evaluate(input({ author, reviews: [approve(BOT)] }));
+      assert.equal(r.pass, true, `expected ${author} to pass`);
+      assert.equal(r.details.externalAuthor, false);
+    }
+  });
+});
+
 describe('actorsToCheck', () => {
-  test('lists non-bot labelers and approvers, not the author, the App, or github-actions', () => {
+  test('lists author and non-bot labelers and approvers, not the App or github-actions', () => {
     const got = actorsToCheck(input({
       labels: ['severity-low', 'severity-high', 'severity-medium'],
       timeline: [lab('severity-low', APP), lab('severity-high', 'Maint1'), lab('severity-medium', 'github-actions[bot]')],
       reviews: [approve('maint2'), approve(BOT), approve('author'), approve('x', HEAD, 'CHANGES_REQUESTED')],
     }));
-    assert.deepEqual(got, ['maint1', 'maint2']);
+    assert.deepEqual(got, ['author', 'maint1', 'maint2']);
   });
 
-  test('skips a configured bot that applied a label', () => {
+  test('skips a configured bot that applied a label or authored the PR', () => {
     const got = actorsToCheck(input({
+      author: BOT,
       labels: ['severity-low'],
       timeline: [lab('severity-low', BOT)],
     }));
