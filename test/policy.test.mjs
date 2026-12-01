@@ -651,6 +651,15 @@ describe('rule: external authors', () => {
       assert.equal(r.details.externalAuthor, false);
     }
   });
+
+  test('bot-authored PR is not reported as external and explains self-approval', () => {
+    const r = evaluate(input({ author: BOT, permissions: {}, reviews: [] }));
+    assert.equal(r.pass, false);
+    assert.equal(r.details.botAuthor, true);
+    assert.equal(r.details.externalAuthor, false);
+    assert.match(r.reason, /the bot cannot approve its own PR/);
+    assert.doesNotMatch(r.reason, /external authors/);
+  });
 });
 
 describe('actorsToCheck', () => {

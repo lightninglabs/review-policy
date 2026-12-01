@@ -767,10 +767,14 @@ export function evaluate(input) {
 
   // Bot approvals are void if any path is never-auto-approve, or if the
   // PR author lacks write access on the repository (external PRs always
-  // require at least one human approval).
+  // require at least one human approval). A configured bot authoring a PR
+  // is handled separately: it cannot self-approve, and isn't an external
+  // author.
   const voidPaths = paths.filter((p) => p === CONFIG_PATH || matchAny(config.neverAutoApprove, p));
-  const externalAuthor = !hasWrite(permissions, author);
+  const botAuthor = bots.has(authorLc);
+  const externalAuthor = !botAuthor && !hasWrite(permissions, author);
   details.botVoidPaths = voidPaths;
+  details.botAuthor = botAuthor;
   details.externalAuthor = externalAuthor;
 
   // Expert author: every floored path must be inside their globs. The
@@ -857,6 +861,7 @@ export function evaluate(input) {
       const voidReasons = [];
       if (voidPaths.length) voidReasons.push(`bot approval does not count for ${voidPaths[0]}`);
       if (externalAuthor) voidReasons.push('bot approval does not count for external authors');
+      if (botAuthor && bots.size === 1) voidReasons.push('the bot cannot approve its own PR');
       const voidNote = voidReasons.length ? `; ${voidReasons.join('; ')}` : '';
       reason = `${label}: needs ${want}, has ${have} ${where}${voidNote}`;
     }

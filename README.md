@@ -213,10 +213,11 @@ Where the design above leaves room, v1 does this:
   doesn't edit the policy file. The relief never takes the requirement to
   zero approvals: an expert at LOW, MEDIUM, or HIGH still needs the bot on the
   head or one human.
-- **External authors** (PR authors without write access on the repository)
-  cannot merge on bot approval alone; bot approvals are void on their PRs so at
-  least one human must approve. Maintainers with write access who open PRs from
-  personal forks still qualify for bot approval on LOW.
+- **External authors** (PR authors without write access on the repository,
+  including GitHub Apps such as `dependabot[bot]`) cannot merge on bot approval
+  alone; bot approvals are void on their PRs so at least one human must approve.
+  Maintainers with write access who open PRs from personal forks still qualify
+  for bot approval on LOW.
 - **The policy file** counts as a CRITICAL floored path and a
   never-auto-approve path, whatever the config says.
 - **Globs** match whole paths: `**` is any number of directories, `*` and `?`
@@ -288,7 +289,7 @@ jobs:
     steps:
       - uses: lightninglabs/review-policy@<sha>
         with:
-          app_id: ${{ vars.REVIEW_POLICY_APP_ID }}
+          app_id: ${{ vars.REVIEW_POLICY_APP_ID || secrets.REVIEW_POLICY_APP_ID }}
           private_key: ${{ secrets.REVIEW_POLICY_APP_KEY }}
 ```
 
