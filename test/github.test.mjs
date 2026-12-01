@@ -53,7 +53,7 @@ function env(eventName, event, extra = {}) {
 }
 
 function world(pr = prState(), over = {}) {
-  return fakeGitHub({ repo: REPO, prs: { 7: pr }, config: { master: README_CONFIG }, permissions: { maint1: 'write', maint2: 'admin' }, ...over });
+  return fakeGitHub({ repo: REPO, prs: { 7: pr }, config: { master: README_CONFIG }, permissions: { author: 'write', maint1: 'write', maint2: 'admin' }, ...over });
 }
 
 const quiet = () => {};
@@ -100,6 +100,20 @@ describe('run', () => {
     assert.equal(c.conclusion, 'success');
     assert.equal(c.output.title, 'LOW: bot approval (head abc1234)');
     assert.match(readFileSync(e.GITHUB_STEP_SUMMARY, 'utf8'), /PASS/);
+  });
+
+  test('LOW from an external author fails on bot approval alone and passes with 1 human', async () => {
+    const pr = prState({ reviews: [review(1, BOT)] });
+    pr.pull.user = { login: 'external-contributor' };
+    const gh = world(pr);
+    const e = env('pull_request_target', { pull_request: { number: 7 } });
+    const [r1] = await run({ env: e, fetch: gh.fetch, log: quiet });
+    assert.equal(r1.pass, false);
+    assert.match(r1.reason, /bot approval does not count for external authors/);
+    assert.match(gh.state.checkRuns[0].output.summary, /External author/);
+    pr.reviews.push(review(2, 'maint1'));
+    const [r2] = await run({ env: e, fetch: gh.fetch, log: quiet });
+    assert.equal(r2.pass, true);
   });
 
   test('a second run updates the same check run', async () => {
@@ -232,7 +246,7 @@ describe('run', () => {
     const gh = world(prState({ reviews: [review(1, BOT), review(2, 'author'), review(3, 'maint1'), review(4, 'maint2', 'COMMENTED')] }));
     const client = createClient({ token: 't0ken', apiUrl: API, fetch: gh.fetch });
     const input = await gatherInputs(client, REPO, 7, { appLogin: APP });
-    assert.deepEqual(input.permissions, { maint1: 'write' });
+    assert.deepEqual(input.permissions, { author: 'write', maint1: 'write' });
   });
 });
 
@@ -592,7 +606,7 @@ describe('shared head commit', () => {
       { permissions: { maint1: 'write', maint2: 'admin', author: 'write' } },
     );
     gh.state.prs[8] = twin({
-      pull: { labels: [{ name: 'severity-low' }] },
+      pull: { user: { login: 'maint2' }, labels: [{ name: 'severity-low' }] },
       timeline: [labeled('severity-low', 'author')],
       reviews: [review(2, BOT)],
     });
@@ -617,7 +631,7 @@ describe('shared head commit', () => {
   test('when every PR sharing the head passes, the check passes', async () => {
     const gh = world(prState({ reviews: [review(1, BOT)] }));
     gh.state.prs[8] = twin({
-      pull: { labels: [{ name: 'severity-low' }] },
+      pull: { user: { login: 'maint2' }, labels: [{ name: 'severity-low' }] },
       timeline: [labeled('severity-low', 'maint1')],
       reviews: [review(2, BOT)],
     });

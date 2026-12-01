@@ -200,6 +200,7 @@ export function summarize(result, { spoofable = false } = {}) {
   if (d.floorSeverity) row('Path floor', `${d.floorSeverity.toUpperCase()}: ${d.flooredPaths.slice(0, 20).join(', ')}${d.flooredPaths.length > 20 ? ', …' : ''}`);
   if (d.configEdited) row('Policy file', `${CONFIG_PATH} changed: CRITICAL, bot approval void, no expert rule`);
   if (d.botVoidPaths?.length) row('Bot approval void', d.botVoidPaths.slice(0, 20).join(', '));
+  if (d.externalAuthor) row('External author', 'author lacks write access; bot approval does not count');
   if (d.expert !== undefined) row('Expert rule', d.expert ? 'applies' : 'does not apply');
   if (d.requirement) {
     const r = d.requirement;

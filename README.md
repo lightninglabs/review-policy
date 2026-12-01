@@ -32,7 +32,7 @@ flowchart LR
     PR --> GW[Gateway review<br/>GitHub Actions]
     SEV -->|severity-* label| POL
     GW -->|findings + verdict| BOT[Claw review loop]
-    BOT -->|APPROVE as the review bot,<br/>or CHANGES_REQUESTED| POL
+    BOT -->|APPROVE on LOW as the review bot| POL
     HUM[Human reviewers] -->|APPROVE| POL
     CFG[.github/review-policy.yml<br/>from the base branch] --> POL
     POL{{review-policy check<br/>reported by the review-policy App}} -->|pass / fail| RS[Ruleset:<br/>required status check<br/>from the App only]
@@ -40,23 +40,22 @@ flowchart LR
     MERGE -->|merge_group| POL
 ```
 
-- **Severity classifier:** labels each PR's risk. A maintainer triggers it
-  manually ([lnd#11424](https://github.com/lightningnetwork/lnd/issues/11424)).
+- **Severity classifier:** labels each PR's risk (`max(path floor, LLM)`).
 - **Gateway:** reviews the code and reports findings.
 - **Claw review loop:** our OpenClaw bot. It follows Gateway through fixes,
-  then approves LOW PRs as the **review bot** account, and posts
-  `CHANGES_REQUESTED` on higher tiers.
+  posts reviews as comments, and approves LOW PRs as the **review bot** account.
+  It does not post `CHANGES_REQUESTED`; `review-policy` is the sole merge gate.
 - **review-policy (this repo):** the gate. The bot's reviews are signals; this
   check is what makes the ruleset block or allow the merge.
 
 ## Identities
 
-Two identities make this work, and neither is the account that opens PRs:
+Two identities make this work:
 
 | Identity | What it is | Why |
 | --- | --- | --- |
-| **Review bot** | A dedicated machine **user** with write access, listed in `bots` | GitHub counts only approvals from accounts with write access toward the ruleset's required approval. A GitHub App's `APPROVE`, such as Gateway's, does not count. It must not be `litbot-9000`, which also opens PRs and cannot approve its own. |
-| **review-policy App** | A GitHub App with `checks: write`, `pull-requests: read`, and `contents: read` | Reports the check. The ruleset requires the check **from this App's integration id**, so no other workflow or App can satisfy it. |
+| **Review bot** | `litbot-9000` (a machine **user** with write access, listed in `bots`) | GitHub counts only approvals from accounts with write access toward the ruleset's required approval. A GitHub App's `APPROVE`, such as Gateway's, does not count. Because `litbot-9000` also opens PRs and GitHub blocks self-approval, PRs authored by `litbot-9000` always need one human approval. |
+| **review-policy App** | `lightninglabs-review-policy` (GitHub App with `checks: write`, `issues: write`, `pull-requests: read`, and `contents: read`) | Reports the check and applies trusted `severity-*` labels. The ruleset requires the check **from this App's integration id**, so no other workflow or App can satisfy it. |
 
 The App's private key lives in an Actions environment whose deployment branch
 policy allows only the default branch. Workflows that run from the default
@@ -114,10 +113,10 @@ sequenceDiagram
     Q->>A: merged
 ```
 
-On a HIGH PR, the claw posts `CHANGES_REQUESTED` instead of approving, and the
-check stays red until a human approves the current head. If the author pushes
-after the bot approved, the bot's approval stops counting; the claw re-reviews
-the new head through Gateway and approves again only if it is clean.
+On a HIGH PR, the claw does not approve (it posts review comments only), and
+the check stays red until a human approves the current head. If the author
+pushes after the bot approved, the bot's approval stops counting; the claw
+re-reviews the new head through Gateway and approves again only if it is clean.
 
 ## Why a required check and not just bot reviews
 
@@ -144,7 +143,7 @@ version: 1
 # Accounts whose approvals count as "the bot", never as humans. Each must be
 # a user with write access; App approvals do not count toward the ruleset.
 bots:
-  - "<review bot login>"
+  - "litbot-9000"
 
 # Minimum severity by path, evaluated on the current diff. The final severity
 # is never lower than this.
@@ -190,6 +189,7 @@ to that repository's paths.
 | Approvals after a push | MEDIUM human approvals carry over only if every file changed since the approved commit is outside the floor and outside `never_auto_approve`. LOW and MEDIUM otherwise follow the rows above. |
 | Experts | Applies only if the expert is the PR author and every floored path the PR touches matches one of their globs. Lowers the requirement by one, never below one human at CRITICAL. |
 | Never auto-approve | If any changed path matches, a bot approval satisfies nothing |
+| External authors | If the PR author lacks write access on the repository, a bot approval satisfies nothing (external PRs always require at least 1 human approval) |
 
 ### Implementation details
 
@@ -213,6 +213,11 @@ Where the design above leaves room, v1 does this:
   doesn't edit the policy file. The relief never takes the requirement to
   zero approvals: an expert at LOW, MEDIUM, or HIGH still needs the bot on the
   head or one human.
+- **External authors** (PR authors without write access on the repository,
+  including GitHub Apps such as `dependabot[bot]`) cannot merge on bot approval
+  alone; bot approvals are void on their PRs so at least one human must approve.
+  Maintainers with write access who open PRs from personal forks still qualify
+  for bot approval on LOW.
 - **The policy file** counts as a CRITICAL floored path and a
   never-auto-approve path, whatever the config says.
 - **Globs** match whole paths: `**` is any number of directories, `*` and `?`
@@ -284,7 +289,7 @@ jobs:
     steps:
       - uses: lightninglabs/review-policy@<sha>
         with:
-          app_id: ${{ vars.REVIEW_POLICY_APP_ID }}
+          app_id: ${{ vars.REVIEW_POLICY_APP_ID || secrets.REVIEW_POLICY_APP_ID }}
           private_key: ${{ secrets.REVIEW_POLICY_APP_KEY }}
 ```
 
@@ -323,7 +328,7 @@ merges before making it required.
    **Deployment branches** to **Selected branches** and allow only the default
    branch.
 2. Add the App's private key there as the secret `REVIEW_POLICY_APP_KEY`, and
-   its id as the variable `REVIEW_POLICY_APP_ID`.
+   its id as the variable (or secret) `REVIEW_POLICY_APP_ID`.
 
 One caveat to validate before relying on the key: it is not yet confirmed
 against a live repository how GitHub applies the deployment-branch policy to
@@ -370,11 +375,6 @@ The tests fail if `dist/` is out of date.
 
 ## Open questions
 
-- Should a push invalidate the severity label itself, forcing reclassification?
-  Today the floor is recomputed on every push and bot approvals must be on the
-  head, which covers the LOW path; a stricter option is to treat a label
-  applied before the latest push as stale.
-- Who creates and owns the review bot user and the review-policy App?
 - Does the `review-policy` environment's deployment-branch policy admit
   `merge_group` and non-default-base `pull_request_target` jobs on a live
   repository? See "Setting up the App key".

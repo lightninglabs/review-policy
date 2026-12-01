@@ -631,15 +631,16 @@ function floorOf(config, path) {
 }
 
 // actorsToCheck lists the logins whose repository permission the
-// evaluation needs: severity labelers and approving reviewers that are
-// not bots.
+// evaluation needs: the PR author, severity labelers, and approving
+// reviewers that are not bots.
 export function actorsToCheck(input) {
   const { config, labels, timeline, reviews, author } = input;
   const bots = new Set((config?.bots ?? []).map(lc));
-  const skip = new Set([ACTIONS_BOT, lc(author), lc(input.appLogin), ...bots]);
+  const skip = new Set([ACTIONS_BOT, lc(input.appLogin), ...bots]);
   const out = new Set();
+  if (author && !skip.has(lc(author))) out.add(lc(author));
   for (const { actor } of latestLabelers(labels, timeline)) {
-    if (actor && !skip.has(lc(actor))) out.add(lc(actor));
+    if (actor && !skip.has(lc(actor)) && lc(actor) !== lc(author)) out.add(lc(actor));
   }
   for (const r of latestReviews(reviews)) {
     const who = lc(r.user);
@@ -764,9 +765,17 @@ export function evaluate(input) {
   const severity = maxSeverity(labelSeverity, floorSeverity);
   const SEV = severity.toUpperCase();
 
-  // Bot approvals are void if any path is never-auto-approve.
+  // Bot approvals are void if any path is never-auto-approve, or if the
+  // PR author lacks write access on the repository (external PRs always
+  // require at least one human approval). A configured bot authoring a PR
+  // is handled separately: it cannot self-approve, and isn't an external
+  // author.
   const voidPaths = paths.filter((p) => p === CONFIG_PATH || matchAny(config.neverAutoApprove, p));
+  const botAuthor = bots.has(authorLc);
+  const externalAuthor = !botAuthor && !hasWrite(permissions, author);
   details.botVoidPaths = voidPaths;
+  details.botAuthor = botAuthor;
+  details.externalAuthor = externalAuthor;
 
   // Expert author: every floored path must be inside their globs. The
   // PR must touch at least one floored path, and must not edit the
@@ -812,6 +821,7 @@ export function evaluate(input) {
     else if (bots.has(whoLc)) {
       if (!onHead) ignored.push({ login: who, why: `bot approved ${short(r.commitId)}, not the head` });
       else if (voidPaths.length) ignored.push({ login: who, why: 'bot approval void on never-auto-approve paths' });
+      else if (externalAuthor) ignored.push({ login: who, why: 'bot approval void for external author' });
       else botApprovals.push(who);
     } else if (!hasWrite(permissions, who)) ignored.push({ login: who, why: 'no write access' });
     else if (onHead) humans.push(who);
@@ -848,7 +858,11 @@ export function evaluate(input) {
       const want = needHumans
         ? `${plural(needHumans, 'human approval')} plus the bot or another human`
         : 'the bot or 1 human';
-      const voidNote = voidPaths.length ? `; bot approval does not count for ${voidPaths[0]}` : '';
+      const voidReasons = [];
+      if (voidPaths.length) voidReasons.push(`bot approval does not count for ${voidPaths[0]}`);
+      if (externalAuthor) voidReasons.push('bot approval does not count for external authors');
+      if (botAuthor && bots.size === 1) voidReasons.push('the bot cannot approve its own PR');
+      const voidNote = voidReasons.length ? `; ${voidReasons.join('; ')}` : '';
       reason = `${label}: needs ${want}, has ${have} ${where}${voidNote}`;
     }
   }
@@ -1182,6 +1196,7 @@ export function summarize(result, { spoofable = false } = {}) {
   if (d.floorSeverity) row('Path floor', `${d.floorSeverity.toUpperCase()}: ${d.flooredPaths.slice(0, 20).join(', ')}${d.flooredPaths.length > 20 ? ', …' : ''}`);
   if (d.configEdited) row('Policy file', `${CONFIG_PATH} changed: CRITICAL, bot approval void, no expert rule`);
   if (d.botVoidPaths?.length) row('Bot approval void', d.botVoidPaths.slice(0, 20).join(', '));
+  if (d.externalAuthor) row('External author', 'author lacks write access; bot approval does not count');
   if (d.expert !== undefined) row('Expert rule', d.expert ? 'applies' : 'does not apply');
   if (d.requirement) {
     const r = d.requirement;
