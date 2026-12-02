@@ -55,6 +55,7 @@ function makeWorld({
   permissions = { author: 'write', maint1: 'write' },
   llmResponse = { severity: 'low', reason: 'comment only' },
   stopReason = 'end_turn',
+  llmStatus = 200,
 } = {}) {
   const labels = (pr.labels ?? []).map((name) => (typeof name === 'string' ? { name } : name));
   const state = {
@@ -90,6 +91,9 @@ function makeWorld({
     if (href.startsWith(ANTHROPIC_API)) {
       const body = JSON.parse(init.body);
       llmCalls.push({ url: href, headers: init.headers, body });
+      if (llmStatus !== 200) {
+        return new Response('overloaded', { status: llmStatus });
+      }
       return new Response(
         JSON.stringify({
           stop_reason: stopReason,
@@ -221,6 +225,26 @@ describe('runClassify end-to-end', () => {
         new RegExp(`stop_reason="${stopReason}"`),
       );
     }
+  });
+
+  test('clears stale App severity-low when Anthropic fails (529), preserving maintainer labels', async () => {
+    const w = makeWorld({
+      pr: { labels: ['severity-low', 'severity-medium'] },
+      timeline: [
+        { event: 'labeled', label: { name: 'severity-low' }, actor: { login: APP_BOT } },
+        { event: 'labeled', label: { name: 'severity-medium' }, actor: { login: 'maint1' } },
+      ],
+      llmStatus: 529,
+    });
+    await assert.rejects(
+      runClassify({
+        env: makeEnv('pull_request_target', { pull_request: { number: 7 } }),
+        fetch: w.fetch,
+        log: quiet,
+      }),
+      /Anthropic API 529/,
+    );
+    assert.deepEqual(w.labelOps, [{ op: 'delete', label: 'severity-low' }]);
   });
 
   test('LLM cannot downgrade below deterministic path floor', async () => {

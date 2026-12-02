@@ -415,7 +415,18 @@ export async function runClassify({ env = process.env, fetch = globalThis.fetch,
         floorSeverity,
       });
       diffIncomplete = built.diffIncomplete;
-      const llm = await callAnthropic({ apiKey: anthropicApiKey, model, prompt: built.prompt, apiUrl: anthropicApiUrl, fetch });
+      let llm;
+      try {
+        llm = await callAnthropic({ apiKey: anthropicApiKey, model, prompt: built.prompt, apiUrl: anthropicApiUrl, fetch });
+      } catch (err) {
+        // Fail closed: clear any stale App-applied severity-* labels so
+        // an earlier classification cannot stand in for this head.
+        await syncSeverityLabels(client, repo, number, labels, null, triggerLabel, {
+          labelActors,
+          appLogin: auth.login,
+        }).catch(() => {});
+        throw err;
+      }
       const effectiveLlm = diffIncomplete ? maxSeverity(llm.severity, 'medium') : llm.severity;
       finalSeverity = maxSeverity(trustedFloor, effectiveLlm);
       if (trustedFloor && finalSeverity !== effectiveLlm) {
