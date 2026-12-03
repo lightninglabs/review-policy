@@ -22,6 +22,15 @@ inputs:
       Fallback token when app_id and private_key are not set. Needs
       checks:write, contents:read, and pull-requests:read.
     default: ${{ github.token }}
+  keybase_webhook_url:
+    description: >-
+      Optional Keybase webhookbot HTTPS URL for real-time failure alerts when
+      the check hits an operational error (never fires on normal PR failures).
+    required: false
+  alert_owner:
+    description: >-
+      Optional handle (e.g. @saubyk) mentioned in Keybase failure alerts.
+    required: false
 runs:
   using: node24
   main: dist/review-policy.mjs

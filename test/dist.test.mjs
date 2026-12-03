@@ -17,6 +17,7 @@ test('dist/review-policy.mjs is up to date with src/', () => {
   cpSync(join(root, 'dist'), join(dir, 'dist'), { recursive: true });
   execFileSync(process.execPath, [join(dir, 'scripts/build.mjs')]);
   assert.equal(readFileSync(join(dir, 'dist/review-policy.mjs'), 'utf8'), readFileSync(join(root, 'dist/review-policy.mjs'), 'utf8'), 'run: node scripts/build.mjs');
+  assert.equal(readFileSync(join(dir, 'dist/classify.mjs'), 'utf8'), readFileSync(join(root, 'dist/classify.mjs'), 'utf8'), 'run: node scripts/build.mjs');
 });
 
 test('dist evaluates like src', () => {
@@ -26,8 +27,10 @@ test('dist evaluates like src', () => {
 });
 
 test('dist has no imports beyond node builtins', () => {
-  const src = readFileSync(join(root, 'dist/review-policy.mjs'), 'utf8');
-  for (const m of src.matchAll(/^import .* from '([^']+)';$/gm)) assert.match(m[1], /^node:/);
+  for (const file of ['dist/review-policy.mjs', 'dist/classify.mjs']) {
+    const src = readFileSync(join(root, file), 'utf8');
+    for (const m of src.matchAll(/^import .* from '([^']+)';$/gm)) assert.match(m[1], /^node:/);
+  }
 });
 
 test('running dist without an environment exits 1 with an error', () => {
