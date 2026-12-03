@@ -4,6 +4,7 @@ import { readFileSync, appendFileSync } from 'node:fs';
 import { CONFIG_PATH, parseConfig } from './config.mjs';
 import { createClient } from './github.mjs';
 import { installationToken } from './app.mjs';
+import { sendKeybaseAlert } from './alert.mjs';
 import { evaluate, actorsToCheck, staleApprovalCommits, ACTIONS_BOT } from './policy.mjs';
 
 export const CHECK_NAME = 'review-policy';
@@ -312,85 +313,93 @@ const HEX_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 // the relevant commit, so an earlier PASS cannot stand in for a run that
 // never finished.
 export async function run({ env = process.env, fetch = globalThis.fetch, log = console.log } = {}) {
-  const repo = env.GITHUB_REPOSITORY;
-  if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) throw new Error('GITHUB_REPOSITORY is not set');
-  const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
-  const auth = await authenticate(env, repo, fetch, log);
-  const client = createClient({ token: auth.token, apiUrl: auth.apiUrl, fetch });
-  // Labels count when this login applied them. It defaults to the App
-  // the token belongs to; github-actions[bot] never counts.
-  const appLogin = String(env.INPUT_APP_LOGIN ?? '').trim() || auth.login;
-  const report = { slug: auth.slug, spoofable: auth.spoofable };
-  const summary = (title, result) => {
-    if (env.GITHUB_STEP_SUMMARY) {
-      appendFileSync(env.GITHUB_STEP_SUMMARY, `### ${title}\n\n${summarize(result, report)}\n\n`);
-    }
-  };
-  // failClosed writes a failing check on sha, swallowing any error of its
-  // own: the original error is the one the run rethrows.
-  const failClosed = async (sha, message) => {
-    const result = { pass: false, severity: null, reason: message, details: {} };
-    try {
-      await writeCheck(client, repo, sha, result, report);
-      summary(`fail closed ${sha.slice(0, 7)}`, result);
-    } catch {
-      // Nothing more can be reported; the run still fails.
-    }
-  };
+  let activePrNumber = null;
   try {
-    let targets;
-    try {
-      targets = await prTargets(client, repo, env.GITHUB_EVENT_NAME, event);
-    } catch (err) {
-      // Fail closed on every commit the payload names: a queue entry or
-      // PR the check cannot read gets a failing check rather than none.
-      const shas = [event.merge_group?.head_sha, event.pull_request?.head?.sha, event.workflow_run?.head_sha];
-      for (const sha of new Set(shas.filter((s) => HEX_SHA.test(String(s))))) {
-        await failClosed(String(sha), err.message);
+    const repo = env.GITHUB_REPOSITORY;
+    if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) throw new Error('GITHUB_REPOSITORY is not set');
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+    if (Number.isInteger(event?.pull_request?.number)) activePrNumber = event.pull_request.number;
+    const auth = await authenticate(env, repo, fetch, log);
+    const client = createClient({ token: auth.token, apiUrl: auth.apiUrl, fetch });
+    // Labels count when this login applied them. It defaults to the App
+    // the token belongs to; github-actions[bot] never counts.
+    const appLogin = String(env.INPUT_APP_LOGIN ?? '').trim() || auth.login;
+    const report = { slug: auth.slug, spoofable: auth.spoofable };
+    const summary = (title, result) => {
+      if (env.GITHUB_STEP_SUMMARY) {
+        appendFileSync(env.GITHUB_STEP_SUMMARY, `### ${title}\n\n${summarize(result, report)}\n\n`);
       }
-      throw err;
-    }
-    if (targets.length === 0) log('review-policy: no pull request for this event');
-    const results = [];
-    // Open PRs are listed lazily, once, so every PR sharing a head commit
-    // can be evaluated together. merge_group reports on its own head and
-    // does not need the list.
-    let open = null;
-    for (const { number, reportSha, base, headSha } of targets) {
-      let input;
+    };
+    // failClosed writes a failing check on sha, swallowing any error of its
+    // own: the original error is the one the run rethrows.
+    const failClosed = async (sha, message) => {
+      const result = { pass: false, severity: null, reason: message, details: {} };
       try {
-        input = await gatherInputs(client, repo, number, { appLogin });
-        let result;
-        if (reportSha === undefined) {
-          open ??= await client.paginate(`/repos/${repo}/pulls`, { query: { state: 'open', per_page: 100 } });
-          result = await evaluateSharedHead(client, repo, open, number, input, appLogin);
-        } else {
-          result = evaluate(input);
-        }
-        if (result === null) {
-          log(`review-policy: #${number} is closed and no open PR shares its head; nothing to report`);
-          continue;
-        }
-        if (base !== undefined && input.baseRef !== base) {
-          result = { ...result, pass: false, reason: `PR #${number} targets ${input.baseRef}, not the merge group's base ${base}` };
-        }
-        if (reportSha) result.details = { ...result.details, mergeGroup: { headSha: reportSha, number } };
-        await writeCheck(client, repo, reportSha ?? input.headSha, result, report);
-        log(`review-policy: #${number} ${result.pass ? 'PASS' : 'FAIL'}: ${result.reason}`);
-        summary(`#${number}`, result);
-        results.push({ number, ...result });
+        await writeCheck(client, repo, sha, result, report);
+        summary(`fail closed ${sha.slice(0, 7)}`, result);
+      } catch {
+        // Nothing more can be reported; the run still fails.
+      }
+    };
+    try {
+      let targets;
+      try {
+        targets = await prTargets(client, repo, env.GITHUB_EVENT_NAME, event);
       } catch (err) {
-        const payloadSha = event.pull_request?.number === number ? event.pull_request?.head?.sha : null;
-        const sha = reportSha ?? input?.headSha ?? err?.headSha ?? headSha ?? payloadSha;
-        if (HEX_SHA.test(String(sha))) {
-          await failClosed(String(sha), `could not evaluate PR #${number}: ${err.message}`);
+        // Fail closed on every commit the payload names: a queue entry or
+        // PR the check cannot read gets a failing check rather than none.
+        const shas = [event.merge_group?.head_sha, event.pull_request?.head?.sha, event.workflow_run?.head_sha];
+        for (const sha of new Set(shas.filter((s) => HEX_SHA.test(String(s))))) {
+          await failClosed(String(sha), err.message);
         }
         throw err;
       }
+      if (targets.length === 0) log('review-policy: no pull request for this event');
+      const results = [];
+      // Open PRs are listed lazily, once, so every PR sharing a head commit
+      // can be evaluated together. merge_group reports on its own head and
+      // does not need the list.
+      let open = null;
+      for (const { number, reportSha, base, headSha } of targets) {
+        activePrNumber = number;
+        let input;
+        try {
+          input = await gatherInputs(client, repo, number, { appLogin });
+          let result;
+          if (reportSha === undefined) {
+            open ??= await client.paginate(`/repos/${repo}/pulls`, { query: { state: 'open', per_page: 100 } });
+            result = await evaluateSharedHead(client, repo, open, number, input, appLogin);
+          } else {
+            result = evaluate(input);
+          }
+          if (result === null) {
+            log(`review-policy: #${number} is closed and no open PR shares its head; nothing to report`);
+            continue;
+          }
+          if (base !== undefined && input.baseRef !== base) {
+            result = { ...result, pass: false, reason: `PR #${number} targets ${input.baseRef}, not the merge group's base ${base}` };
+          }
+          if (reportSha) result.details = { ...result.details, mergeGroup: { headSha: reportSha, number } };
+          await writeCheck(client, repo, reportSha ?? input.headSha, result, report);
+          log(`review-policy: #${number} ${result.pass ? 'PASS' : 'FAIL'}: ${result.reason}`);
+          summary(`#${number}`, result);
+          results.push({ number, ...result });
+        } catch (err) {
+          const payloadSha = event.pull_request?.number === number ? event.pull_request?.head?.sha : null;
+          const sha = reportSha ?? input?.headSha ?? err?.headSha ?? headSha ?? payloadSha;
+          if (HEX_SHA.test(String(sha))) {
+            await failClosed(String(sha), `could not evaluate PR #${number}: ${err.message}`);
+          }
+          throw err;
+        }
+      }
+      return results;
+    } finally {
+      // An installation token lives an hour; revoke it once done.
+      if (!auth.spoofable) await client.request('DELETE', '/installation/token').catch(() => {});
     }
-    return results;
-  } finally {
-    // An installation token lives an hour; revoke it once done.
-    if (!auth.spoofable) await client.request('DELETE', '/installation/token').catch(() => {});
+  } catch (err) {
+    await sendKeybaseAlert({ env, source: CHECK_NAME, prNumber: activePrNumber, error: err, fetch, log });
+    throw err;
   }
 }

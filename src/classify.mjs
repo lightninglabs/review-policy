@@ -9,6 +9,7 @@ import { readFileSync, appendFileSync } from 'node:fs';
 import { CONFIG_PATH, SEVERITIES, parseConfig } from './config.mjs';
 import { createClient } from './github.mjs';
 import { installationToken, CLASSIFY_APP_PERMISSIONS } from './app.mjs';
+import { sendKeybaseAlert } from './alert.mjs';
 import { ACTIONS_BOT, changedPaths, floorOf, hasWrite, maxSeverity } from './policy.mjs';
 
 export const DEFAULT_MODEL = 'claude-opus-5-5';
@@ -319,155 +320,162 @@ async function syncSeverityLabels(client, repo, number, currentLabels, desiredSe
 }
 
 export async function runClassify({ env = process.env, fetch = globalThis.fetch, log = console.log } = {}) {
-  const repo = env.GITHUB_REPOSITORY;
-  if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) throw new Error('GITHUB_REPOSITORY is not set');
-  const eventName = env.GITHUB_EVENT_NAME;
-  const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
-  const number = resolvePrNumber(eventName, event);
-
-  const appId = String(env.INPUT_APP_ID ?? '').trim();
-  const privateKey = String(env.INPUT_PRIVATE_KEY ?? '');
-  if (!appId || !privateKey.trim()) {
-    throw new Error('app_id and private_key are required so severity labels are applied by the review-policy App');
-  }
-  const apiUrl = env.GITHUB_API_URL || undefined;
-  const model = String(env.INPUT_MODEL ?? '').trim() || DEFAULT_MODEL;
-  const triggerLabel = String(env.INPUT_TRIGGER_LABEL ?? '').trim() || DEFAULT_TRIGGER_LABEL;
-  const anthropicApiKey = String(env.INPUT_ANTHROPIC_API_KEY ?? '').trim();
-  const anthropicApiUrl = String(env.INPUT_ANTHROPIC_API_URL ?? '').trim() || 'https://api.anthropic.com';
-
-  const auth = await installationToken({
-    appId,
-    privateKey,
-    repo,
-    apiUrl,
-    fetch,
-    permissions: CLASSIFY_APP_PERMISSIONS,
-  });
-  log(`::add-mask::${auth.token}`);
-  const client = createClient({ token: auth.token, apiUrl, fetch });
-
+  let prNumber = null;
   try {
-    const pr = await client.request('GET', `/repos/${repo}/pulls/${number}`);
-    const labels = (pr.labels ?? []).map((l) => l.name);
-    if (labels.some((l) => lower(l) === SKIP_LABEL)) {
-      log(`review-policy/classify: #${number} has ${SKIP_LABEL}; skipping`);
-      return { number, skipped: true, reason: SKIP_LABEL };
+    const repo = env.GITHUB_REPOSITORY;
+    if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) throw new Error('GITHUB_REPOSITORY is not set');
+    const eventName = env.GITHUB_EVENT_NAME;
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+    const number = resolvePrNumber(eventName, event);
+    prNumber = number;
+
+    const appId = String(env.INPUT_APP_ID ?? '').trim();
+    const privateKey = String(env.INPUT_PRIVATE_KEY ?? '');
+    if (!appId || !privateKey.trim()) {
+      throw new Error('app_id and private_key are required so severity labels are applied by the review-policy App');
     }
+    const apiUrl = env.GITHUB_API_URL || undefined;
+    const model = String(env.INPUT_MODEL ?? '').trim() || DEFAULT_MODEL;
+    const triggerLabel = String(env.INPUT_TRIGGER_LABEL ?? '').trim() || DEFAULT_TRIGGER_LABEL;
+    const anthropicApiKey = String(env.INPUT_ANTHROPIC_API_KEY ?? '').trim();
+    const anthropicApiUrl = String(env.INPUT_ANTHROPIC_API_URL ?? '').trim() || 'https://api.anthropic.com';
 
-    const [config, files, timelineRaw] = await Promise.all([
-      readBaseConfig(client, repo, pr.base.ref),
-      client.paginate(`/repos/${repo}/pulls/${number}/files`),
-      client.paginate(`/repos/${repo}/issues/${number}/timeline`),
-    ]);
-    const timeline = timelineRaw
-      .filter((e) => e.event === 'labeled' || e.event === 'unlabeled')
-      .map((e) => ({ event: e.event, label: e.label?.name, actor: e.actor?.login }));
+    const auth = await installationToken({
+      appId,
+      privateKey,
+      repo,
+      apiUrl,
+      fetch,
+      permissions: CLASSIFY_APP_PERMISSIONS,
+    });
+    log(`::add-mask::${auth.token}`);
+    const client = createClient({ token: auth.token, apiUrl, fetch });
 
-    const author = pr.user?.login ?? '';
-    const bots = new Set(config.bots.map(lower));
-    const appLc = lower(auth.login);
-    const actors = new Set();
-    if (author && lower(author) !== ACTIONS_BOT && lower(author) !== appLc) actors.add(lower(author));
-    const labelActors = latestLabelActorMap(labels, timeline);
-    for (const raw of labels) {
-      const name = lower(raw);
-      if (SEVERITY_LABEL_RE.test(name) || OVERRIDE_LABEL_RE.test(name) || name === lower(triggerLabel)) {
-        const actor = labelActors.get(name);
-        if (actor && lower(actor) !== ACTIONS_BOT && lower(actor) !== appLc) actors.add(lower(actor));
+    try {
+      const pr = await client.request('GET', `/repos/${repo}/pulls/${number}`);
+      const labels = (pr.labels ?? []).map((l) => l.name);
+      if (labels.some((l) => lower(l) === SKIP_LABEL)) {
+        log(`review-policy/classify: #${number} has ${SKIP_LABEL}; skipping`);
+        return { number, skipped: true, reason: SKIP_LABEL };
       }
-    }
-    const permissions = {};
-    for (const login of [...actors].sort()) {
-      permissions[login] = await fetchPermission(client, repo, login);
-    }
 
-    const { floorSeverity, flooredPaths } = computePathFloor(config, files);
-    const override = findTrustedOverride(labels, timeline, author, permissions, bots);
-    const maintainerSeverity = findTrustedSeverity(labels, timeline, author, permissions, bots);
-    const trustedFloor = maxSeverity(floorSeverity, maintainerSeverity);
-    const trustedAuthor = hasWrite(permissions, author);
-    const triggered = eventName === 'workflow_dispatch' || hasTrustedTrigger(labels, timeline, triggerLabel, author, permissions, bots);
+      const [config, files, timelineRaw] = await Promise.all([
+        readBaseConfig(client, repo, pr.base.ref),
+        client.paginate(`/repos/${repo}/pulls/${number}/files`),
+        client.paginate(`/repos/${repo}/issues/${number}/timeline`),
+      ]);
+      const timeline = timelineRaw
+        .filter((e) => e.event === 'labeled' || e.event === 'unlabeled')
+        .map((e) => ({ event: e.event, label: e.label?.name, actor: e.actor?.login }));
 
-    let finalSeverity;
-    let source;
-    let reason;
-    let diffIncomplete = false;
+      const author = pr.user?.login ?? '';
+      const bots = new Set(config.bots.map(lower));
+      const appLc = lower(auth.login);
+      const actors = new Set();
+      if (author && lower(author) !== ACTIONS_BOT && lower(author) !== appLc) actors.add(lower(author));
+      const labelActors = latestLabelActorMap(labels, timeline);
+      for (const raw of labels) {
+        const name = lower(raw);
+        if (SEVERITY_LABEL_RE.test(name) || OVERRIDE_LABEL_RE.test(name) || name === lower(triggerLabel)) {
+          const actor = labelActors.get(name);
+          if (actor && lower(actor) !== ACTIONS_BOT && lower(actor) !== appLc) actors.add(lower(actor));
+        }
+      }
+      const permissions = {};
+      for (const login of [...actors].sort()) {
+        permissions[login] = await fetchPermission(client, repo, login);
+      }
 
-    if (override) {
-      finalSeverity = maxSeverity(trustedFloor, override);
-      source = 'override';
-      reason = trustedFloor && finalSeverity !== override
-        ? `override ${override} raised to ${trustedFloor}`
-        : `maintainer override (${override})`;
-    } else if (trustedFloor === 'critical') {
-      finalSeverity = 'critical';
-      source = floorSeverity === 'critical' ? 'floor' : 'maintainer';
-      reason = floorSeverity === 'critical'
-        ? `deterministic path floor CRITICAL (${flooredPaths[0]})`
-        : 'maintainer-applied severity-critical';
-    } else if (trustedAuthor || triggered) {
-      const built = buildClassifierPrompt({
-        title: pr.title,
-        body: pr.body,
-        files,
-        filesTotal: pr.changed_files,
-        floorSeverity,
-      });
-      diffIncomplete = built.diffIncomplete;
-      let llm;
-      try {
-        llm = await callAnthropic({ apiKey: anthropicApiKey, model, prompt: built.prompt, apiUrl: anthropicApiUrl, fetch });
-      } catch (err) {
-        // Fail closed: clear any stale App-applied severity-* labels so
-        // an earlier classification cannot stand in for this head.
-        await syncSeverityLabels(client, repo, number, labels, null, triggerLabel, {
+      const { floorSeverity, flooredPaths } = computePathFloor(config, files);
+      const override = findTrustedOverride(labels, timeline, author, permissions, bots);
+      const maintainerSeverity = findTrustedSeverity(labels, timeline, author, permissions, bots);
+      const trustedFloor = maxSeverity(floorSeverity, maintainerSeverity);
+      const trustedAuthor = hasWrite(permissions, author);
+      const triggered = eventName === 'workflow_dispatch' || hasTrustedTrigger(labels, timeline, triggerLabel, author, permissions, bots);
+
+      let finalSeverity;
+      let source;
+      let reason;
+      let diffIncomplete = false;
+
+      if (override) {
+        finalSeverity = maxSeverity(trustedFloor, override);
+        source = 'override';
+        reason = trustedFloor && finalSeverity !== override
+          ? `override ${override} raised to ${trustedFloor}`
+          : `maintainer override (${override})`;
+      } else if (trustedFloor === 'critical') {
+        finalSeverity = 'critical';
+        source = floorSeverity === 'critical' ? 'floor' : 'maintainer';
+        reason = floorSeverity === 'critical'
+          ? `deterministic path floor CRITICAL (${flooredPaths[0]})`
+          : 'maintainer-applied severity-critical';
+      } else if (trustedAuthor || triggered) {
+        const built = buildClassifierPrompt({
+          title: pr.title,
+          body: pr.body,
+          files,
+          filesTotal: pr.changed_files,
+          floorSeverity,
+        });
+        diffIncomplete = built.diffIncomplete;
+        let llm;
+        try {
+          llm = await callAnthropic({ apiKey: anthropicApiKey, model, prompt: built.prompt, apiUrl: anthropicApiUrl, fetch });
+        } catch (err) {
+          // Fail closed: clear any stale App-applied severity-* labels so
+          // an earlier classification cannot stand in for this head.
+          await syncSeverityLabels(client, repo, number, labels, null, triggerLabel, {
+            labelActors,
+            appLogin: auth.login,
+          }).catch(() => {});
+          throw err;
+        }
+        const effectiveLlm = diffIncomplete ? maxSeverity(llm.severity, 'medium') : llm.severity;
+        finalSeverity = maxSeverity(trustedFloor, effectiveLlm);
+        if (trustedFloor && finalSeverity !== effectiveLlm) {
+          source = maintainerSeverity && maxSeverity(floorSeverity, maintainerSeverity) === maintainerSeverity && floorSeverity !== maintainerSeverity
+            ? 'maintainer'
+            : 'floor';
+          reason = `model rated ${llm.severity}, raised to ${finalSeverity} (${llm.reason})`;
+        } else if (diffIncomplete && effectiveLlm !== llm.severity) {
+          source = 'llm-clamped';
+          reason = `model rated ${llm.severity}, raised to medium because diff was incomplete/truncated (${llm.reason})`;
+        } else {
+          source = 'llm';
+          reason = diffIncomplete ? `${llm.reason} (diff incomplete/truncated)` : llm.reason;
+        }
+      } else {
+        // External author without trigger (and floor is not CRITICAL):
+        // clear any stale App-applied severity-* labels so review-policy
+        // fails closed with "needs severity" until a maintainer triggers
+        // classification or labels the PR. Maintainer-applied severity-*
+        // labels are never removed.
+        const cleared = await syncSeverityLabels(client, repo, number, labels, null, triggerLabel, {
           labelActors,
           appLogin: auth.login,
-        }).catch(() => {});
-        throw err;
+        });
+        log(`review-policy/classify: #${number} external author without ${triggerLabel}; cleared stale App labels (${cleared.removed.join(', ') || 'none'})`);
+        return { number, skipped: true, reason: `external author awaiting ${triggerLabel}`, ...cleared };
       }
-      const effectiveLlm = diffIncomplete ? maxSeverity(llm.severity, 'medium') : llm.severity;
-      finalSeverity = maxSeverity(trustedFloor, effectiveLlm);
-      if (trustedFloor && finalSeverity !== effectiveLlm) {
-        source = maintainerSeverity && maxSeverity(floorSeverity, maintainerSeverity) === maintainerSeverity && floorSeverity !== maintainerSeverity
-          ? 'maintainer'
-          : 'floor';
-        reason = `model rated ${llm.severity}, raised to ${finalSeverity} (${llm.reason})`;
-      } else if (diffIncomplete && effectiveLlm !== llm.severity) {
-        source = 'llm-clamped';
-        reason = `model rated ${llm.severity}, raised to medium because diff was incomplete/truncated (${llm.reason})`;
-      } else {
-        source = 'llm';
-        reason = diffIncomplete ? `${llm.reason} (diff incomplete/truncated)` : llm.reason;
-      }
-    } else {
-      // External author without trigger (and floor is not CRITICAL):
-      // clear any stale App-applied severity-* labels so review-policy
-      // fails closed with "needs severity" until a maintainer triggers
-      // classification or labels the PR. Maintainer-applied severity-*
-      // labels are never removed.
-      const cleared = await syncSeverityLabels(client, repo, number, labels, null, triggerLabel, {
+
+      const synced = await syncSeverityLabels(client, repo, number, labels, finalSeverity, triggerLabel, {
         labelActors,
         appLogin: auth.login,
       });
-      log(`review-policy/classify: #${number} external author without ${triggerLabel}; cleared stale App labels (${cleared.removed.join(', ') || 'none'})`);
-      return { number, skipped: true, reason: `external author awaiting ${triggerLabel}`, ...cleared };
+      log(`review-policy/classify: #${number} -> ${synced.label} (${source}): ${reason}`);
+      if (env.GITHUB_STEP_SUMMARY) {
+        appendFileSync(
+          env.GITHUB_STEP_SUMMARY,
+          `### Severity classification: #${number}\n\n- **Label:** \`${synced.label}\`\n- **Source:** ${source}\n- **Path floor:** ${floorSeverity ?? 'none'}\n- **Diff incomplete:** ${diffIncomplete ? 'yes (minimum medium)' : 'no'}\n- **Reason:** ${reason}\n\n`,
+        );
+      }
+      return { number, severity: finalSeverity, source, reason, floorSeverity, diffIncomplete, ...synced };
+    } finally {
+      await client.request('DELETE', '/installation/token').catch(() => {});
     }
-
-    const synced = await syncSeverityLabels(client, repo, number, labels, finalSeverity, triggerLabel, {
-      labelActors,
-      appLogin: auth.login,
-    });
-    log(`review-policy/classify: #${number} -> ${synced.label} (${source}): ${reason}`);
-    if (env.GITHUB_STEP_SUMMARY) {
-      appendFileSync(
-        env.GITHUB_STEP_SUMMARY,
-        `### Severity classification: #${number}\n\n- **Label:** \`${synced.label}\`\n- **Source:** ${source}\n- **Path floor:** ${floorSeverity ?? 'none'}\n- **Diff incomplete:** ${diffIncomplete ? 'yes (minimum medium)' : 'no'}\n- **Reason:** ${reason}\n\n`,
-      );
-    }
-    return { number, severity: finalSeverity, source, reason, floorSeverity, diffIncomplete, ...synced };
-  } finally {
-    await client.request('DELETE', '/installation/token').catch(() => {});
+  } catch (err) {
+    await sendKeybaseAlert({ env, source: 'review-policy/classify', prNumber, error: err, fetch, log });
+    throw err;
   }
 }

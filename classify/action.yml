@@ -21,6 +21,15 @@ inputs:
   anthropic_api_url:
     description: Optional Anthropic API base URL override.
     required: false
+  keybase_webhook_url:
+    description: >-
+      Optional Keybase webhookbot HTTPS URL for real-time failure alerts when
+      classification hits an operational error.
+    required: false
+  alert_owner:
+    description: >-
+      Optional handle (e.g. @saubyk) mentioned in Keybase failure alerts.
+    required: false
 runs:
   using: node24
   main: ../dist/classify.mjs

@@ -43,5 +43,5 @@ function bundle(order, outRelPath, label) {
   writeFileSync(new URL(outRelPath, root), header + '\n' + bodies.join('\n'));
 }
 
-bundle(['yaml', 'glob', 'config', 'policy', 'github', 'app', 'main', 'cli'], 'dist/review-policy.mjs', 'review-policy');
-bundle(['yaml', 'glob', 'config', 'policy', 'github', 'app', 'classify', 'classify-cli'], 'dist/classify.mjs', 'review-policy/classify');
+bundle(['yaml', 'glob', 'config', 'policy', 'github', 'app', 'alert', 'main', 'cli'], 'dist/review-policy.mjs', 'review-policy');
+bundle(['yaml', 'glob', 'config', 'policy', 'github', 'app', 'alert', 'classify', 'classify-cli'], 'dist/classify.mjs', 'review-policy/classify');

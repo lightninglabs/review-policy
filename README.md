@@ -418,6 +418,21 @@ jobs:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
+## Failure alerts (Keybase)
+
+Both `review-policy` and `review-policy/classify` accept two optional inputs for
+real-time operational alerting:
+
+- `keybase_webhook_url`: an `https://` Keybase webhookbot URL (stored as a
+  secret in the default-branch `review-policy` environment, e.g.
+  `${{ secrets.KEYBASE_WEBHOOK_URL }}`).
+- `alert_owner`: optional handle (e.g. `@saubyk`) mentioned in the alert.
+
+Alerts fire **only** on operational/infrastructure errors (App auth failure,
+GitHub/Anthropic API errors, unparsable events)—never on normal PR policy
+failures such as missing approvals or `needs severity`. Alert delivery is
+best-effort and never masks the underlying job failure.
+
 ## Development
 
 ```sh
